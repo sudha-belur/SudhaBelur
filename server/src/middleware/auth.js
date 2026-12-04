@@ -1,8 +1,7 @@
-import jwt from 'jsonwebtoken';
 import { createClient } from '@supabase/supabase-js';
 import { env, hasSupabaseAuth } from '../config/env.js';
 import { db } from '../database/index.js';
-import { forbiddenError, unauthorizedError } from '../utils/errors.js';
+import { AppError, forbiddenError, unauthorizedError } from '../utils/errors.js';
 
 let supabaseAdminVerifier = null;
 if (hasSupabaseAuth) {
@@ -11,42 +10,65 @@ if (hasSupabaseAuth) {
   });
 }
 
+let testTokenVerifier = null;
+
+export function setTokenVerifierForTest(verifierFn) {
+  if (env.nodeEnv !== 'test') {
+    throw new Error('setTokenVerifierForTest is only allowed in test environment.');
+  }
+  testTokenVerifier = verifierFn;
+}
+
+async function verifyWithSupabase(token) {
+  if (!supabaseAdminVerifier) {
+    throw unauthorizedError('Supabase Auth is not configured on the server.');
+  }
+
+  const [{ data: userData, error: userError }, { data: aalData, error: aalError }] =
+    await Promise.all([
+      supabaseAdminVerifier.auth.getUser(token),
+      supabaseAdminVerifier.auth.mfa.getAuthenticatorAssuranceLevel(token),
+    ]);
+
+  if (userError || !userData?.user) {
+    throw unauthorizedError('Invalid or expired Supabase authentication token.');
+  }
+
+  if (aalError || !aalData) {
+    throw unauthorizedError('Unable to verify multi-factor authentication level.');
+  }
+
+  return {
+    authUserId: userData.user.id,
+    email: userData.user.email || null,
+    aal: aalData.currentLevel || 'aal1',
+  };
+}
+
 export async function verifyAdminToken(token) {
   if (!token) {
     throw unauthorizedError('Authentication token is required.');
   }
 
-  // 1. Try SudhaBelur MFA-verified session JWT
-  try {
-    const payload = jwt.verify(token, env.sessionJwtSecret, {
-      audience: 'sudhabelur-admin',
-      issuer: 'sudhabelur-api',
-    });
-    if (!payload || !payload.mfa || !payload.adminId) {
-      throw unauthorizedError('Invalid or incomplete authentication session.');
-    }
-    const adminUser = await db.getAdminById(payload.adminId);
-    if (!adminUser) {
-      throw forbiddenError('Administrator account is not on the allowlist.');
-    }
-    if (!adminUser.is_active || adminUser.role !== 'admin') {
-      throw forbiddenError('Administrator account is inactive.');
-    }
-    return adminUser;
-  } catch (err) {
-    if (err.status === 403) throw err;
-    if (!hasSupabaseAuth) {
-      throw unauthorizedError('Invalid or expired session token.');
-    }
+  const verified =
+    env.nodeEnv === 'test' && testTokenVerifier
+      ? await testTokenVerifier(token)
+      : await verifyWithSupabase(token);
+
+  if (!verified || !verified.authUserId) {
+    throw unauthorizedError('Invalid authentication token.');
   }
 
-  // 2. Fallback: verify Supabase Auth JWT when Supabase Auth is configured
-  const { data, error } = await supabaseAdminVerifier.auth.getUser(token);
-  if (error || !data?.user) {
-    throw unauthorizedError('Invalid or expired authentication token.');
+  // Strictly enforce MFA at aal2: reject password-only (aal1) sessions
+  if (verified.aal !== 'aal2') {
+    throw new AppError(
+      403,
+      'MFA_REQUIRED',
+      'Two-factor authentication (aal2) is required to access administrator APIs.'
+    );
   }
 
-  const adminUser = await db.getAdminByAuthUserId(data.user.id);
+  const adminUser = await db.getAdminByAuthUserId(verified.authUserId);
   if (!adminUser) {
     throw forbiddenError('Authenticated user is not authorized to administer SudhaBelur.');
   }
@@ -54,7 +76,11 @@ export async function verifyAdminToken(token) {
     throw forbiddenError('Administrator access has been deactivated.');
   }
 
-  return adminUser;
+  return {
+    ...adminUser,
+    email: verified.email || adminUser.username || null,
+    aal: verified.aal,
+  };
 }
 
 export async function requireAdmin(req, res, next) {

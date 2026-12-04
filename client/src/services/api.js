@@ -1,22 +1,11 @@
+import { supabase } from '../lib/supabase.js';
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '');
 
-const ADMIN_TOKEN_KEY = 'sudhabelur_admin_token';
-
-export function getAdminToken() {
-  try {
-    return sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function setAdminToken(token) {
-  try {
-    if (token) sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
-    else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
-  } catch {
-    // ignore storage errors
-  }
+export async function getAdminAccessToken() {
+  if (!supabase) return '';
+  const { data } = await supabase.auth.getSession();
+  return data?.session?.access_token || '';
 }
 
 export class ApiError extends Error {
@@ -35,7 +24,7 @@ async function request(path, options = {}) {
     headers['Content-Type'] = 'application/json';
   }
   if (auth) {
-    const token = getAdminToken();
+    const token = await getAdminAccessToken();
     if (token) headers.Authorization = `Bearer ${token}`;
   }
 
@@ -48,8 +37,8 @@ async function request(path, options = {}) {
 
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (auth && res.status === 401) {
-      setAdminToken('');
+    if (auth && res.status === 401 && supabase) {
+      await supabase.auth.signOut().catch(() => {});
     }
     const errInfo = payload?.error || {};
     throw new ApiError(
@@ -80,13 +69,8 @@ export const publicApi = {
 };
 
 export const adminApi = {
-  loginStep1: (credentials) =>
-    request('/admin/auth/login', { method: 'POST', body: credentials }),
-  verifyOtp: (payload) =>
-    request('/admin/auth/verify-otp', { method: 'POST', body: payload }),
-  resendOtp: (challenge_id) =>
-    request('/admin/auth/resend-otp', { method: 'POST', body: { challenge_id } }),
   getMe: () => request('/admin/auth/me', { auth: true }),
+  auditLogin: () => request('/admin/auth/audit-login', { method: 'POST', auth: true }),
   logout: () => request('/admin/auth/logout', { method: 'POST', auth: true }),
 
   getDashboard: () => request('/admin/dashboard', { auth: true }),

@@ -1,137 +1,212 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Eye, EyeOff, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, ShieldCheck, Copy, Check } from 'lucide-react';
 import { PageShell } from '../../components/layout/PageShell.jsx';
 import { Button } from '../../components/ui/Button.jsx';
-import { adminApi, getAdminToken, setAdminToken } from '../../services/api.js';
+import { hasSupabaseConfig, supabase } from '../../lib/supabase.js';
+import { adminApi } from '../../services/api.js';
+
+function normalizeQrSrc(qrCode) {
+  if (!qrCode) return '';
+  if (qrCode.startsWith('data:')) return qrCode;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(qrCode)}`;
+}
 
 export function AdminLoginPage() {
   const navigate = useNavigate();
 
-  const [step, setStep] = useState('credentials'); // 'credentials' | 'otp'
-  const [username, setUsername] = useState('');
+  const [step, setStep] = useState('checking'); // 'checking' | 'credentials' | 'totp_verify' | 'totp_enroll'
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  const [challenge, setChallenge] = useState(null);
-  const [otp, setOtp] = useState('');
+  const [factorId, setFactorId] = useState('');
+  const [enrollData, setEnrollData] = useState(null);
+  const [totpCode, setTotpCode] = useState('');
+  const [copiedSecret, setCopiedSecret] = useState(false);
+
   const [loading, setLoading] = useState(false);
-  const [resending, setResending] = useState(false);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
 
-  const otpFormRef = useRef(null);
-  const otpInputRef = useRef(null);
-  const otpAbortRef = useRef(null);
+  const codeInputRef = useRef(null);
 
-  useEffect(() => {
-    if (getAdminToken()) {
-      adminApi
-        .getMe()
-        .then(() => navigate('/admin', { replace: true }))
-        .catch(() => setAdminToken(''));
+  const startTotpEnrollment = async () => {
+    if (!supabase) return;
+    // Clean up any unfinished unverified TOTP factors before enrolling a fresh one
+    const { data: listData } = await supabase.auth.mfa.listFactors();
+    const unverified = (listData?.all || []).filter(
+      (f) => f.factor_type === 'totp' && f.status !== 'verified'
+    );
+    for (const factor of unverified) {
+      await supabase.auth.mfa.unenroll({ factorId: factor.id }).catch(() => {});
     }
-  }, [navigate]);
 
-  const stopSmsOtpListener = () => {
-    if (otpAbortRef.current) {
-      otpAbortRef.current.abort();
-      otpAbortRef.current = null;
+    const { data: enrolled, error: enrollError } = await supabase.auth.mfa.enroll({
+      factorType: 'totp',
+      friendlyName: 'SudhaBelur Admin Authenticator',
+      issuer: 'SudhaBelur',
+    });
+    if (enrollError || !enrolled) {
+      throw new Error(enrollError?.message || 'Could not start authenticator setup.');
+    }
+    setEnrollData(enrolled);
+    setFactorId(enrolled.id);
+    setTotpCode('');
+    setStep('totp_enroll');
+  };
+
+  const evaluateMfaSession = async () => {
+    if (!supabase) {
+      setStep('credentials');
+      return;
+    }
+
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData?.session) {
+      setStep('credentials');
+      return;
+    }
+
+    const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (aalData?.currentLevel === 'aal2') {
+      try {
+        await adminApi.getMe();
+        navigate('/admin', { replace: true });
+        return;
+      } catch (err) {
+        await supabase.auth.signOut().catch(() => {});
+        setError(err.message || 'This account is not authorized to administer SudhaBelur.');
+        setStep('credentials');
+        return;
+      }
+    }
+
+    // Session is at aal1: require TOTP verification or initial TOTP enrollment
+    const { data: factorsData, error: factorsErr } = await supabase.auth.mfa.listFactors();
+    if (factorsErr) {
+      await supabase.auth.signOut().catch(() => {});
+      setStep('credentials');
+      return;
+    }
+
+    const verifiedTotp = (factorsData?.totp || []).filter((f) => f.status === 'verified');
+    if (verifiedTotp.length > 0) {
+      setFactorId(verifiedTotp[0].id);
+      setTotpCode('');
+      setStep('totp_verify');
+    } else {
+      await startTotpEnrollment();
     }
   };
 
-  const startSmsOtpListener = () => {
-    if (!('OTPCredential' in window)) return;
-    if (otpAbortRef.current) {
-      otpAbortRef.current.abort();
-      otpAbortRef.current = null;
-    }
-    const ac = new AbortController();
-    otpAbortRef.current = ac;
-    navigator.credentials
-      .get({
-        otp: { transport: ['sms'] },
-        signal: ac.signal,
+  useEffect(() => {
+    if (!supabase) return undefined;
+    let cancelled = false;
+    supabase.auth
+      .getSession()
+      .then(() => {
+        if (!cancelled) return evaluateMfaSession();
+        return undefined;
       })
-      .then((credential) => {
-        if (credential?.code) {
-          setOtp(credential.code);
-          otpFormRef.current?.requestSubmit();
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err.message || 'Unable to check session.');
+          setStep('credentials');
         }
-      })
-      .catch(() => {});
-  };
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
-    if (step !== 'otp') {
-      stopSmsOtpListener();
-      return undefined;
+    if (step === 'totp_verify' || step === 'totp_enroll') {
+      codeInputRef.current?.focus();
     }
-    otpInputRef.current?.focus();
-    startSmsOtpListener();
-    return () => stopSmsOtpListener();
   }, [step]);
 
-  const handleStep1Submit = async (e) => {
+  const handlePasswordSubmit = async (e) => {
     e.preventDefault();
-    if (loading) return;
+    if (loading || !supabase) return;
     setError('');
-    setNotice('');
 
     try {
       setLoading(true);
-      const res = await adminApi.loginStep1({ username: username.trim(), password });
-      setChallenge(res);
-      setOtp('');
-      setStep('otp');
+      const { error: signInErr } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (signInErr) {
+        throw new Error(signInErr.message || 'Invalid email or password.');
+      }
+      await evaluateMfaSession();
     } catch (err) {
-      setError(err.message || 'Invalid credentials.');
+      setError(err.message || 'Sign in failed.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleVerifyOtp = async (e) => {
+  const handleTotpSubmit = async (e) => {
     e.preventDefault();
-    stopSmsOtpListener();
-    if (loading || !challenge) return;
+    if (loading || !supabase || !factorId) return;
     setError('');
-    setNotice('');
 
-    if (!/^\d{6}$/.test(otp.trim())) {
-      setError('Enter the 6-digit verification code sent to your registered phone.');
+    const code = totpCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setError('Enter the 6-digit code from your authenticator app.');
       return;
     }
 
     try {
       setLoading(true);
-      const res = await adminApi.verifyOtp({
-        challenge_id: challenge.challenge_id,
-        otp: otp.trim(),
+      const { error: verifyErr } = await supabase.auth.mfa.challengeAndVerify({
+        factorId,
+        code,
       });
-      setAdminToken(res.token);
+      if (verifyErr) {
+        throw new Error(verifyErr.message || 'Invalid authenticator code. Please try again.');
+      }
+
+      const { data: aalAfter } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (aalAfter?.currentLevel !== 'aal2') {
+        throw new Error('MFA verification did not elevate the session to aal2.');
+      }
+
+      // Confirm backend allowlist + aal2 check and record audit log
+      await adminApi.getMe();
+      await adminApi.auditLogin().catch(() => {});
       navigate('/admin', { replace: true });
     } catch (err) {
-      setError(err.message || 'Verification failed. Check your code and try again.');
+      if (err.status === 403 && err.code !== 'MFA_REQUIRED') {
+        await supabase.auth.signOut().catch(() => {});
+        setStep('credentials');
+      }
+      setError(err.message || 'Two-factor verification failed.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleResend = async () => {
-    if (!challenge || resending) return;
+  const handleSignOutReset = async () => {
+    if (supabase) await supabase.auth.signOut().catch(() => {});
+    setEnrollData(null);
+    setFactorId('');
+    setTotpCode('');
     setError('');
-    setNotice('');
+    setStep('credentials');
+  };
+
+  const handleCopySecret = async () => {
+    const secret = enrollData?.totp?.secret;
+    if (!secret) return;
     try {
-      setResending(true);
-      const res = await adminApi.resendOtp(challenge.challenge_id);
-      setChallenge(res);
-      setNotice(`A new verification code has been sent to ${res.masked_phone}.`);
-      startSmsOtpListener();
-    } catch (err) {
-      setError(err.message || 'Could not resend verification code.');
-    } finally {
-      setResending(false);
+      await navigator.clipboard.writeText(secret);
+      setCopiedSecret(true);
+      setTimeout(() => setCopiedSecret(false), 3000);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -146,13 +221,29 @@ export function AdminLoginPage() {
             Administrator Sign In
           </h1>
           <p className="text-sm text-muted-foreground leading-relaxed">
-            Restricted access for SudhaBelur management. SMS two-factor verification is required.
+            Restricted access for SudhaBelur management. Authenticator app verification (MFA) is
+            required.
           </p>
         </div>
 
-        {step === 'credentials' ? (
+        {!hasSupabaseConfig ? (
+          <div
+            role="alert"
+            className="p-6 bg-card border border-destructive text-sm text-destructive space-y-2"
+          >
+            <p className="font-medium">Supabase configuration missing</p>
+            <p>
+              Set <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> in{' '}
+              <code>client/.env</code> to enable administrator authentication.
+            </p>
+          </div>
+        ) : step === 'checking' ? (
+          <div className="p-8 bg-card border border-border text-center text-sm text-muted-foreground">
+            Checking session status…
+          </div>
+        ) : step === 'credentials' ? (
           <form
-            onSubmit={handleStep1Submit}
+            onSubmit={handlePasswordSubmit}
             method="POST"
             className="p-6 md:p-8 bg-card border border-border space-y-5"
           >
@@ -166,21 +257,21 @@ export function AdminLoginPage() {
             )}
 
             <div className="space-y-1.5">
-              <label htmlFor="admin-username" className="block text-sm font-medium text-foreground">
-                Username
+              <label htmlFor="admin-email" className="block text-sm font-medium text-foreground">
+                Administrator Email
               </label>
               <input
-                id="admin-username"
-                name="username"
-                type="text"
+                id="admin-email"
+                name="email"
+                type="email"
                 required
-                autoComplete="username"
+                autoComplete="email"
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
                 enterKeyHint="next"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
                 className="w-full min-h-12 px-3.5 bg-background border border-input text-base text-foreground"
               />
             </div>
@@ -218,13 +309,12 @@ export function AdminLoginPage() {
             </div>
 
             <Button type="submit" size="lg" disabled={loading} className="w-full py-4">
-              {loading ? 'Verifying…' : 'Continue to SMS Verification'}
+              {loading ? 'Signing In…' : 'Continue to Authenticator Verification'}
             </Button>
           </form>
         ) : (
           <form
-            ref={otpFormRef}
-            onSubmit={handleVerifyOtp}
+            onSubmit={handleTotpSubmit}
             method="POST"
             className="p-6 md:p-8 bg-card border border-border space-y-5"
           >
@@ -237,87 +327,95 @@ export function AdminLoginPage() {
               </div>
             )}
 
-            {notice && (
-              <div
-                role="status"
-                className="p-3.5 border border-border bg-muted/40 text-sm text-foreground"
-              >
-                {notice}
+            {step === 'totp_enroll' && enrollData?.totp ? (
+              <div className="space-y-4">
+                <div className="p-4 bg-muted/30 border border-border text-sm text-muted-foreground leading-relaxed">
+                  Set up your authenticator app (Google Authenticator, Microsoft Authenticator, or
+                  Authy) by scanning this QR code, then enter the 6-digit code below.
+                </div>
+                <div className="p-4 bg-background border border-border flex flex-col items-center gap-3">
+                  <img
+                    src={normalizeQrSrc(enrollData.totp.qr_code)}
+                    alt="Scan QR code with your authenticator app"
+                    className="size-48 bg-white p-2 border border-border"
+                  />
+                  <div className="w-full space-y-1 text-center">
+                    <p className="text-xs uppercase tracking-wider text-muted-foreground">
+                      Manual Setup Key
+                    </p>
+                    <div className="flex items-center justify-center gap-2">
+                      <code className="text-xs font-mono bg-muted px-2.5 py-1.5 break-all">
+                        {enrollData.totp.secret}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopySecret}
+                        aria-label="Copy setup key"
+                        className="p-1.5 border border-border hover:bg-muted cursor-pointer"
+                      >
+                        {copiedSecret ? (
+                          <Check className="size-3.5 text-accent" aria-hidden="true" />
+                        ) : (
+                          <Copy className="size-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
               </div>
-            )}
-
-            <div className="p-4 bg-muted/30 border border-border text-sm text-muted-foreground leading-relaxed">
-              Enter the 6-digit SMS verification code sent to{' '}
-              <strong className="font-medium text-foreground">{challenge?.masked_phone}</strong>.
-            </div>
-
-            {challenge?.dev_otp_preview && (
-              <div className="p-3.5 border border-accent/60 bg-accent/10 text-xs text-foreground space-y-1">
-                <p className="font-medium uppercase tracking-wider text-accent">
-                  Local Development SMS Preview
-                </p>
-                <p>
-                  No external SMS provider is configured in this environment. Verification code:{' '}
-                  <strong className="font-mono text-sm">{challenge.dev_otp_preview}</strong>
-                </p>
+            ) : (
+              <div className="p-4 bg-muted/30 border border-border text-sm text-muted-foreground leading-relaxed">
+                Open your authenticator app and enter the 6-digit verification code for{' '}
+                <strong className="font-medium text-foreground">SudhaBelur</strong>.
               </div>
             )}
 
             <div className="space-y-1.5">
-              <label htmlFor="otp-input" className="block text-sm font-medium text-foreground">
-                Verification Code
+              <label htmlFor="totp-input" className="block text-sm font-medium text-foreground">
+                Authenticator Code
               </label>
-              <p id="otp-format-hint" className="text-xs text-muted-foreground">
+              <p id="totp-format-hint" className="text-xs text-muted-foreground">
                 Enter the 6-digit numeric code.
               </p>
               <input
-                ref={otpInputRef}
-                id="otp-input"
-                name="otp"
+                ref={codeInputRef}
+                id="totp-input"
+                name="totp_code"
                 type="text"
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 pattern="\d{6}"
                 maxLength={6}
                 required
-                aria-describedby="otp-format-hint"
-                value={otp}
-                onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                aria-describedby="totp-format-hint"
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 className="w-full min-h-12 px-3.5 bg-background border border-input font-mono text-xl tracking-[0.35em] text-foreground"
               />
             </div>
 
             <Button type="submit" size="lg" disabled={loading} className="w-full py-4">
-              {loading ? 'Signing In…' : 'Verify & Sign In'}
+              {loading
+                ? 'Verifying…'
+                : step === 'totp_enroll'
+                  ? 'Activate Authenticator & Sign In'
+                  : 'Verify & Sign In'}
             </Button>
 
-            <div className="flex items-center justify-between pt-2 text-xs">
+            <div className="pt-2 text-center">
               <button
                 type="button"
-                onClick={handleResend}
-                disabled={resending}
-                className="uppercase tracking-wider text-accent hover:underline cursor-pointer disabled:opacity-50"
+                onClick={handleSignOutReset}
+                className="text-xs uppercase tracking-wider text-muted-foreground hover:text-foreground cursor-pointer"
               >
-                {resending ? 'Sending…' : 'Resend SMS Code'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setStep('credentials');
-                  setChallenge(null);
-                  setOtp('');
-                  setError('');
-                }}
-                className="uppercase tracking-wider text-muted-foreground hover:text-foreground cursor-pointer"
-              >
-                Use Different Account
+                Sign out / Use different account
               </button>
             </div>
           </form>
         )}
 
         <p className="mt-6 text-center text-xs text-muted-foreground">
-          Public administration registration is disabled.{' '}
+          Public administrator registration is disabled.{' '}
           <Link to="/" className="underline underline-offset-4 hover:text-foreground">
             Return to website
           </Link>

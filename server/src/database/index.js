@@ -50,34 +50,6 @@ export const db = {
     return store.admin_users.find((a) => a.auth_user_id === authUserId) || null;
   },
 
-  async getAdminByUsername(username) {
-    const normalized = String(username || '').trim().toLowerCase();
-    if (hasPostgres) {
-      const { rows } = await query(
-        'select id, auth_user_id, username, phone, role, is_active, created_at from admin_users where lower(username) = $1 limit 1',
-        [normalized]
-      );
-      if (rows[0]) return rows[0];
-      // Bootstrap pre-configured admin record if admin_users is empty and username matches configured admin
-      if (normalized === env.admin.username.toLowerCase()) {
-        const countRes = await query('select count(*)::int as cnt from admin_users');
-        if (countRes.rows[0].cnt === 0) {
-          const authUuid = crypto.randomUUID();
-          const inserted = await query(
-            `insert into admin_users (auth_user_id, username, phone, role, is_active)
-             values ($1, $2, $3, 'admin', true)
-             returning id, auth_user_id, username, phone, role, is_active, created_at`,
-            [authUuid, env.admin.username, env.admin.phone]
-          );
-          return inserted.rows[0];
-        }
-      }
-      return null;
-    }
-    const store = await readLocalDb();
-    return store.admin_users.find((a) => (a.username || '').toLowerCase() === normalized) || null;
-  },
-
   async getAdminById(id) {
     if (hasPostgres) {
       const { rows } = await query(

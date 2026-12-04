@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { LogOut, ExternalLink } from 'lucide-react';
-import { adminApi, getAdminToken, setAdminToken } from '../../services/api.js';
+import { supabase } from '../../lib/supabase.js';
+import { adminApi } from '../../services/api.js';
 import { cn } from '../../lib/utils.js';
 
 const ADMIN_NAV = [
@@ -19,26 +20,53 @@ export function AdminLayout() {
 
   useEffect(() => {
     let cancelled = false;
+
     async function verify() {
-      const token = getAdminToken();
-      if (!token) {
+      if (!supabase) {
         navigate('/admin/login', { replace: true });
         return;
       }
+
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (!sessionData?.session) {
+        navigate('/admin/login', { replace: true });
+        return;
+      }
+
+      // Enforce MFA level aal2 on client before rendering admin shell (aal1 is redirected to Step 2)
+      const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (aalData?.currentLevel !== 'aal2') {
+        navigate('/admin/login', { replace: true });
+        return;
+      }
+
       try {
         const res = await adminApi.getMe();
         if (!cancelled) {
           setAdmin(res.admin);
           setChecking(false);
         }
-      } catch {
-        setAdminToken('');
+      } catch (err) {
+        if (err.code !== 'MFA_REQUIRED') {
+          await supabase.auth.signOut().catch(() => {});
+        }
         if (!cancelled) navigate('/admin/login', { replace: true });
       }
     }
+
     verify();
+
+    const { data: sub } = supabase
+      ? supabase.auth.onAuthStateChange((event) => {
+          if (event === 'SIGNED_OUT') {
+            navigate('/admin/login', { replace: true });
+          }
+        })
+      : { data: null };
+
     return () => {
       cancelled = true;
+      sub?.subscription?.unsubscribe();
     };
   }, [navigate]);
 
@@ -46,9 +74,9 @@ export function AdminLayout() {
     try {
       await adminApi.logout();
     } catch {
-      // ignore errors during logout
+      // ignore audit errors during logout
     } finally {
-      setAdminToken('');
+      if (supabase) await supabase.auth.signOut().catch(() => {});
       navigate('/admin/login', { replace: true });
     }
   };
@@ -56,7 +84,7 @@ export function AdminLayout() {
   if (checking) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background text-sm text-muted-foreground">
-        Verifying administrator session…
+        Verifying administrator MFA session…
       </div>
     );
   }
@@ -75,7 +103,8 @@ export function AdminLayout() {
               to="/admin"
               className="font-serif text-2xl font-light tracking-wide text-foreground"
             >
-              SudhaBelur <span className="text-xs font-sans uppercase tracking-wider text-accent">Admin</span>
+              SudhaBelur{' '}
+              <span className="text-xs font-sans uppercase tracking-wider text-accent">Admin</span>
             </Link>
             <nav aria-label="Admin Navigation" className="hidden md:flex items-center gap-6">
               {ADMIN_NAV.map((item) => {
@@ -101,7 +130,8 @@ export function AdminLayout() {
 
           <div className="flex items-center gap-4">
             <span className="hidden sm:inline text-xs text-muted-foreground">
-              Signed in as <strong className="font-medium text-foreground">{admin?.username}</strong>
+              Signed in as{' '}
+              <strong className="font-medium text-foreground">{admin?.email}</strong>
             </span>
             <Link
               to="/"
@@ -135,7 +165,9 @@ export function AdminLayout() {
                 aria-current={active ? 'page' : undefined}
                 className={cn(
                   'text-xs uppercase tracking-wider whitespace-nowrap py-1 border-b',
-                  active ? 'text-foreground border-accent font-medium' : 'text-muted-foreground border-transparent'
+                  active
+                    ? 'text-foreground border-accent font-medium'
+                    : 'text-muted-foreground border-transparent'
                 )}
               >
                 {item.label}

@@ -2,7 +2,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { env } from '../config/env.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '../../data');
@@ -218,8 +217,8 @@ function createInitialSeedData() {
       {
         id: adminId,
         auth_user_id: adminAuthId,
-        username: env.admin.username,
-        phone: env.admin.phone,
+        username: 'admin@sudhabelur.local',
+        phone: null,
         role: 'admin',
         is_active: true,
         created_at: now,

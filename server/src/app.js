@@ -29,7 +29,11 @@ export function createApp() {
     cors({
       origin(origin, callback) {
         if (!origin) return callback(null, true);
-        if (env.clientOrigins.includes(origin)) {
+        const allowed = [...env.clientOrigins];
+        if (!env.isProduction) {
+          allowed.push('http://127.0.0.1:5173', 'http://localhost:5173');
+        }
+        if (allowed.includes(origin)) {
           return callback(null, true);
         }
         return callback(new Error('Origin not allowed by CORS'));

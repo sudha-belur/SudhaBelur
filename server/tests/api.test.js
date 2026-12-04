@@ -3,17 +3,37 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { setLocalDbPathForTest } from '../src/database/localStore.js';
-import { createApp } from '../src/app.js';
+
+process.env.NODE_ENV = 'test';
+
+const { setLocalDbPathForTest } = await import('../src/database/localStore.js');
+const { setTokenVerifierForTest } = await import('../src/middleware/auth.js');
+const { createApp } = await import('../src/app.js');
 
 let server;
 let baseUrl;
 let tempDbFile;
 
+const SEEDED_ADMIN_AUTH_USER_ID = '22222222-2222-4222-8222-222222222222';
+const NON_ADMIN_AUTH_USER_ID = '99999999-9999-4999-8999-999999999999';
+
 test.before(async () => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sudhabelur-test-'));
   tempDbFile = path.join(tempDir, 'test-db.json');
   setLocalDbPathForTest(tempDbFile);
+
+  setTokenVerifierForTest(async (token) => {
+    if (token === 'token-aal1-admin') {
+      return { authUserId: SEEDED_ADMIN_AUTH_USER_ID, email: 'admin@sudhabelur.test', aal: 'aal1' };
+    }
+    if (token === 'token-aal2-admin') {
+      return { authUserId: SEEDED_ADMIN_AUTH_USER_ID, email: 'admin@sudhabelur.test', aal: 'aal2' };
+    }
+    if (token === 'token-aal2-stranger') {
+      return { authUserId: NON_ADMIN_AUTH_USER_ID, email: 'other@example.com', aal: 'aal2' };
+    }
+    return null;
+  });
 
   const app = createApp();
   await new Promise((resolve) => {
@@ -63,7 +83,7 @@ test('public categories and published products follow business rules', async () 
 
   const prodRes = await api('/api/v1/products');
   assert.equal(prodRes.status, 200);
-  assert.equal(prodRes.data.items.length, 7); // 8th seeded item is unpublished
+  assert.equal(prodRes.data.items.length, 7);
   assert.ok(prodRes.data.items.every((p) => !Object.hasOwn(p, 'is_published')));
 
   const draftRes = await api('/api/v1/products/atelier-draft-sample-dress');
@@ -76,7 +96,6 @@ test('public categories and published products follow business rules', async () 
 });
 
 test('guest appointment flow validates fields, blocks unavailable products, and protects privacy', async () => {
-  // Missing required fields
   const badRes = await api('/api/v1/appointments', {
     method: 'POST',
     body: JSON.stringify({ customer_name: 'A' }),
@@ -84,7 +103,6 @@ test('guest appointment flow validates fields, blocks unavailable products, and 
   assert.equal(badRes.status, 400);
   assert.equal(badRes.data.error.code, 'VALIDATION_ERROR');
 
-  // Cannot book unavailable product
   const prodRes = await api('/api/v1/products');
   const unavailable = prodRes.data.items.find((p) => p.availability === 'unavailable');
   const available = prodRes.data.items.find((p) => p.availability === 'available');
@@ -102,7 +120,6 @@ test('guest appointment flow validates fields, blocks unavailable products, and 
   });
   assert.equal(unavailAttempt.status, 400);
 
-  // Successful booking for available product
   const okRes = await api('/api/v1/appointments', {
     method: 'POST',
     body: JSON.stringify({
@@ -120,7 +137,6 @@ test('guest appointment flow validates fields, blocks unavailable products, and 
   assert.ok(okRes.data.reference_code.startsWith('SB-'));
   assert.ok(okRes.data.tracking_credential.startsWith('SBK-'));
 
-  // Status lookup hides personal data
   const lookupRes = await api('/api/v1/appointments/status', {
     method: 'POST',
     body: JSON.stringify({ tracking_credential: okRes.data.tracking_credential }),
@@ -133,7 +149,6 @@ test('guest appointment flow validates fields, blocks unavailable products, and 
   assert.equal(lookupRes.data.address, undefined);
   assert.equal(lookupRes.data.additional_message, undefined);
 
-  // Invalid credential returns generic 404
   const invalidLookup = await api('/api/v1/appointments/status', {
     method: 'POST',
     body: JSON.stringify({ tracking_credential: 'SBK-invalid-credential-1234' }),
@@ -141,48 +156,46 @@ test('guest appointment flow validates fields, blocks unavailable products, and 
   assert.equal(invalidLookup.status, 404);
 });
 
-test('admin 2FA login, appointment approval, product CRUD, and deletion rules work', async () => {
+test('admin APIs enforce aal2 MFA, reject aal1 password-only sessions, and enforce allowlist', async () => {
   // Unauthenticated access rejected
   const unauth = await api('/api/v1/admin/products');
   assert.equal(unauth.status, 401);
 
-  // Wrong password rejected
-  const badLogin = await api('/api/v1/admin/auth/login', {
-    method: 'POST',
-    body: JSON.stringify({ username: 'sudha t s', password: 'wrong' }),
+  // Invalid token rejected
+  const badToken = await api('/api/v1/admin/auth/me', {
+    headers: { Authorization: 'Bearer invalid-token' },
   });
-  assert.equal(badLogin.status, 401);
+  assert.equal(badToken.status, 401);
 
-  // Step 1 valid login
-  const step1 = await api('/api/v1/admin/auth/login', {
-    method: 'POST',
-    body: JSON.stringify({ username: 'sudha t s', password: 'IjboicOcEt5S6501' }),
+  // Password-only (aal1) session MUST be blocked across all admin APIs
+  const aal1Headers = { Authorization: 'Bearer token-aal1-admin' };
+  const aal1Me = await api('/api/v1/admin/auth/me', { headers: aal1Headers });
+  assert.equal(aal1Me.status, 403);
+  assert.equal(aal1Me.data.error.code, 'MFA_REQUIRED');
+
+  const aal1Products = await api('/api/v1/admin/products', { headers: aal1Headers });
+  assert.equal(aal1Products.status, 403);
+  assert.equal(aal1Products.data.error.code, 'MFA_REQUIRED');
+
+  const aal1Dashboard = await api('/api/v1/admin/dashboard', { headers: aal1Headers });
+  assert.equal(aal1Dashboard.status, 403);
+
+  const aal1Appts = await api('/api/v1/admin/appointments', { headers: aal1Headers });
+  assert.equal(aal1Appts.status, 403);
+
+  // Non-allowlisted user even at aal2 MUST be rejected
+  const strangerRes = await api('/api/v1/admin/products', {
+    headers: { Authorization: 'Bearer token-aal2-stranger' },
   });
-  assert.equal(step1.status, 200);
-  assert.ok(step1.data.challenge_id);
-  assert.equal(step1.data.masked_phone, '******6347');
-  assert.ok(step1.data.dev_otp_preview);
+  assert.equal(strangerRes.status, 403);
 
-  // Wrong OTP rejected
-  const badOtp = await api('/api/v1/admin/auth/verify-otp', {
-    method: 'POST',
-    body: JSON.stringify({ challenge_id: step1.data.challenge_id, otp: '000000' }),
-  });
-  assert.equal(badOtp.status, 401);
+  // Active allowlisted admin at aal2 succeeds
+  const authHeader = { Authorization: 'Bearer token-aal2-admin' };
+  const meRes = await api('/api/v1/admin/auth/me', { headers: authHeader });
+  assert.equal(meRes.status, 200);
+  assert.equal(meRes.data.admin.aal, 'aal2');
 
-  // Correct OTP issues session token
-  const step2 = await api('/api/v1/admin/auth/verify-otp', {
-    method: 'POST',
-    body: JSON.stringify({
-      challenge_id: step1.data.challenge_id,
-      otp: step1.data.dev_otp_preview,
-    }),
-  });
-  assert.equal(step2.status, 200);
-  assert.ok(step2.data.token);
-  const authHeader = { Authorization: `Bearer ${step2.data.token}` };
-
-  // Create new product with blank/null price
+  // Create product with blank/null price
   const createProd = await api('/api/v1/admin/products', {
     method: 'POST',
     headers: authHeader,
@@ -199,7 +212,7 @@ test('admin 2FA login, appointment approval, product CRUD, and deletion rules wo
   assert.equal(createProd.data.product.price, null);
   const prodId = createProd.data.product.id;
 
-  // Create two appointments on that product: one will be approved, one kept pending
+  // Create two appointments on that product
   const apptApprovedReq = await api('/api/v1/appointments', {
     method: 'POST',
     body: JSON.stringify({
@@ -224,7 +237,6 @@ test('admin 2FA login, appointment approval, product CRUD, and deletion rules wo
   });
   assert.equal(apptPendingReq.status, 201);
 
-  // Approve first appointment
   const listAppts = await api('/api/v1/admin/appointments?status=pending', { headers: authHeader });
   const kavyaAppt = listAppts.data.items.find(
     (a) => a.reference_code === apptApprovedReq.data.reference_code
@@ -240,7 +252,6 @@ test('admin 2FA login, appointment approval, product CRUD, and deletion rules wo
   assert.equal(approveRes.data.appointment.status, 'approved');
   assert.equal(approveRes.data.appointment.history.length, 2);
 
-  // Verify guest status lookup now shows approved without note
   const guestApprovedStatus = await api('/api/v1/appointments/status', {
     method: 'POST',
     body: JSON.stringify({ tracking_credential: apptApprovedReq.data.tracking_credential }),
@@ -249,7 +260,6 @@ test('admin 2FA login, appointment approval, product CRUD, and deletion rules wo
   assert.equal(guestApprovedStatus.data.status, 'approved');
   assert.equal(guestApprovedStatus.data.note, undefined);
 
-  // Delete product: deletes pending appointment (Meera) and preserves approved appointment (Kavya) with product_id: null
   const delProd = await api(`/api/v1/admin/products/${prodId}`, {
     method: 'DELETE',
     headers: authHeader,
@@ -271,19 +281,7 @@ test('admin 2FA login, appointment approval, product CRUD, and deletion rules wo
 });
 
 test('admin image upload validates magic bytes, supports multi-image reorder and deletion, and dashboard reports counts', async () => {
-  const step1 = await api('/api/v1/admin/auth/login', {
-    method: 'POST',
-    body: JSON.stringify({ username: 'sudha t s', password: 'IjboicOcEt5S6501' }),
-  });
-  const step2 = await api('/api/v1/admin/auth/verify-otp', {
-    method: 'POST',
-    body: JSON.stringify({
-      challenge_id: step1.data.challenge_id,
-      otp: step1.data.dev_otp_preview,
-    }),
-  });
-  const token = step2.data.token;
-  const authHeader = { Authorization: `Bearer ${token}` };
+  const authHeader = { Authorization: 'Bearer token-aal2-admin' };
 
   const prodRes = await api('/api/v1/admin/products', {
     method: 'POST',
@@ -297,7 +295,6 @@ test('admin image upload validates magic bytes, supports multi-image reorder and
   });
   const prodId = prodRes.data.product.id;
 
-  // Signature request
   const sigRes = await api('/api/v1/admin/uploads/signature', {
     method: 'POST',
     headers: authHeader,
@@ -310,7 +307,6 @@ test('admin image upload validates magic bytes, supports multi-image reorder and
   assert.equal(sigRes.status, 200);
   assert.equal(sigRes.data.mode, 'local');
 
-  // Fake non-image file must be rejected by magic-byte check
   const fakeForm = new FormData();
   fakeForm.append('product_id', prodId);
   fakeForm.append('file', new Blob(['not an image'], { type: 'image/png' }), 'fake.png');
@@ -321,7 +317,6 @@ test('admin image upload validates magic bytes, supports multi-image reorder and
   });
   assert.equal(fakeUpload.status, 400);
 
-  // Valid PNG header bytes upload succeeds
   const pngBytes = Buffer.from([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
   ]);
@@ -352,7 +347,6 @@ test('admin image upload validates magic bytes, supports multi-image reorder and
   const img1 = await uploadImg('one.png');
   const img2 = await uploadImg('two.png');
 
-  // Reorder images
   const reorderRes = await api(`/api/v1/admin/products/${prodId}/images/reorder`, {
     method: 'PATCH',
     headers: authHeader,
@@ -361,7 +355,6 @@ test('admin image upload validates magic bytes, supports multi-image reorder and
   assert.equal(reorderRes.status, 200);
   assert.equal(reorderRes.data.images[0].id, img2.id);
 
-  // Delete one image
   const delImgRes = await api(`/api/v1/admin/products/${prodId}/images/${img1.id}`, {
     method: 'DELETE',
     headers: authHeader,
@@ -369,14 +362,12 @@ test('admin image upload validates magic bytes, supports multi-image reorder and
   assert.equal(delImgRes.status, 200);
   assert.equal(delImgRes.data.deleted, true);
 
-  // Dashboard summary
   const dashRes = await api('/api/v1/admin/dashboard', { headers: authHeader });
   assert.equal(dashRes.status, 200);
   assert.equal(typeof dashRes.data.summary.pending, 'number');
   assert.equal(typeof dashRes.data.summary.approved, 'number');
   assert.equal(typeof dashRes.data.summary.rejected, 'number');
 
-  // Clean up test product
   const delProdRes = await api(`/api/v1/admin/products/${prodId}`, {
     method: 'DELETE',
     headers: authHeader,

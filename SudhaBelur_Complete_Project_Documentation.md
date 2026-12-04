@@ -1560,11 +1560,4 @@ The finished product is a boutique catalogue and guest
 appointment-request website with a secure single-admin management
 dashboard---not an online shopping platform.
 
-### Admin details:
-the admin details are already pre decided in the code itself. so you can only have the option to login to admin page but not register. the admin button will only appear in the footer of the website. 
-Admin details:
-username: "sudha t s"
-password: "IjboicOcEt5S6501"
-phone number: 7892546347
 
-so when 2fa , u call this phone number to generate otp and login
