@@ -13,11 +13,12 @@ export function getPool() {
       env.databaseUrl.includes('supabase.co') ||
       env.databaseUrl.includes('sslmode=require');
 
+    const isServerless = Boolean(process.env.VERCEL);
     pool = new Pool({
       connectionString: env.databaseUrl,
       ssl: useSsl ? { rejectUnauthorized: false } : undefined,
-      max: 10,
-      idleTimeoutMillis: 30000,
+      max: isServerless ? 2 : 10,
+      idleTimeoutMillis: isServerless ? 10000 : 30000,
       connectionTimeoutMillis: 10000,
     });
   }
