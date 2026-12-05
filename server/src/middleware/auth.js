@@ -4,10 +4,14 @@ import { db } from '../database/index.js';
 import { AppError, forbiddenError, unauthorizedError } from '../utils/errors.js';
 
 let supabaseAdminVerifier = null;
-if (hasSupabaseAuth) {
-  supabaseAdminVerifier = createClient(env.supabaseUrl, env.supabasePublishableKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
+function getSupabaseAdminVerifier() {
+  if (!hasSupabaseAuth) return null;
+  if (!supabaseAdminVerifier) {
+    supabaseAdminVerifier = createClient(env.supabaseUrl, env.supabasePublishableKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  }
+  return supabaseAdminVerifier;
 }
 
 let testTokenVerifier = null;
@@ -20,14 +24,15 @@ export function setTokenVerifierForTest(verifierFn) {
 }
 
 async function verifyWithSupabase(token) {
-  if (!supabaseAdminVerifier) {
+  const verifier = getSupabaseAdminVerifier();
+  if (!verifier) {
     throw unauthorizedError('Supabase Auth is not configured on the server.');
   }
 
   const [{ data: userData, error: userError }, { data: aalData, error: aalError }] =
     await Promise.all([
-      supabaseAdminVerifier.auth.getUser(token),
-      supabaseAdminVerifier.auth.mfa.getAuthenticatorAssuranceLevel(token),
+      verifier.auth.getUser(token),
+      verifier.auth.mfa.getAuthenticatorAssuranceLevel(token),
     ]);
 
   if (userError || !userData?.user) {

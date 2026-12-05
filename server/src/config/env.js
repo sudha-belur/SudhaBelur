@@ -28,24 +28,29 @@ export function validateProductionEnv() {
   }
 }
 
+const clean = (val) =>
+  String(val || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '');
+
 export const env = {
   nodeEnv,
   isProduction,
   port: Number(process.env.PORT || 5000),
   host: process.env.HOST || '0.0.0.0',
-  clientOrigins: (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
+  clientOrigins: clean(process.env.CLIENT_ORIGIN || 'http://localhost:5173')
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean),
-  databaseUrl: process.env.DATABASE_URL || '',
-  supabaseUrl: process.env.SUPABASE_URL || '',
-  supabasePublishableKey: process.env.SUPABASE_PUBLISHABLE_KEY || '',
+  databaseUrl: clean(process.env.DATABASE_URL),
+  supabaseUrl: clean(process.env.SUPABASE_URL),
+  supabasePublishableKey: clean(process.env.SUPABASE_PUBLISHABLE_KEY),
   cloudinary: {
-    cloudName: process.env.CLOUDINARY_CLOUD_NAME || '',
-    apiKey: process.env.CLOUDINARY_API_KEY || '',
-    apiSecret: process.env.CLOUDINARY_API_SECRET || '',
+    cloudName: clean(process.env.CLOUDINARY_CLOUD_NAME),
+    apiKey: clean(process.env.CLOUDINARY_API_KEY),
+    apiSecret: clean(process.env.CLOUDINARY_API_SECRET),
   },
-  trackingTokenPepper: process.env.TRACKING_TOKEN_PEPPER || devEphemeralSecret,
+  trackingTokenPepper: clean(process.env.TRACKING_TOKEN_PEPPER) || devEphemeralSecret,
 };
 
 export const hasPostgres = Boolean(env.databaseUrl);
