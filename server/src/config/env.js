@@ -14,7 +14,8 @@ const devEphemeralSecret = crypto
   .update(`sudhabelur-dev-${process.cwd()}`)
   .digest('hex');
 
-if (isProduction) {
+export function validateProductionEnv() {
+  if (!isProduction) return;
   const required = [
     'DATABASE_URL',
     'SUPABASE_URL',
@@ -34,7 +35,7 @@ export const env = {
   host: process.env.HOST || '0.0.0.0',
   clientOrigins: (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
     .split(',')
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean),
   databaseUrl: process.env.DATABASE_URL || '',
   supabaseUrl: process.env.SUPABASE_URL || '',

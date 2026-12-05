@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import { env } from './config/env.js';
+import { env, validateProductionEnv } from './config/env.js';
 import { checkPostgresHealth } from './database/pgClient.js';
 import { requestContext } from './middleware/requestContext.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
@@ -15,6 +15,7 @@ import { LOCAL_UPLOADS_DIR } from './modules/uploads/cloudinaryService.js';
 import { adminSettingsRouter, publicSettingsRouter } from './modules/settings/settingsRoutes.js';
 
 export function createApp() {
+  validateProductionEnv();
   const app = express();
 
   app.set('trust proxy', 1);
